@@ -16,6 +16,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -29,6 +30,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -50,31 +52,19 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
-import com.example.anonymous.datastore.ChatCustomizationSettings
-import com.example.anonymous.i2p.I2pdDaemon
-import com.example.anonymous.messaging.MessageManager
-import com.example.anonymous.messaging.OfflineMessageManager
-import com.example.anonymous.network.model.Message
-import com.example.anonymous.repository.ContactRepository
-import com.example.anonymous.utils.PrefsHelper
-import kotlinx.coroutines.launch
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
-import androidx.compose.runtime.collectAsState
-import androidx.compose.ui.Alignment
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextRange
@@ -83,19 +73,36 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import coil.ImageLoader
 import coil.compose.AsyncImage
 import coil.decode.GifDecoder
 import coil.decode.ImageDecoderDecoder
 import coil.request.ImageRequest
+import com.example.anonymous.datastore.ChatCustomizationSettings
+import com.example.anonymous.i2p.I2pdDaemon
 import com.example.anonymous.media.MediaChunkManager
 import com.example.anonymous.media.MediaLoadState
+import com.example.anonymous.messaging.MessageManager
+import com.example.anonymous.messaging.OfflineMessageManager
+import com.example.anonymous.network.model.Message
+import com.example.anonymous.repository.ContactRepository
 import com.example.anonymous.repository.MessageRepository
-import com.example.anonymous.utils.LinkifyText
+import com.example.anonymous.utils.PrefsHelper
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.text.SimpleDateFormat
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.util.Date
+import java.util.Locale
 
 // Editor
 enum class EditorFormat(
@@ -158,6 +165,53 @@ private fun connectionStatusInfo(connectionStatus: I2pdDaemon.DaemonState, isCon
     is I2pdDaemon.DaemonState.Error -> if (connectionStatus.isPermanent) "I2P Error (Permanent)" to Color.Red else "I2P Error" to Color.Red
 }
 
+private sealed interface ChatEntry {
+    val key: String
+
+    data class DayLabel(val day: LocalDate, val label: String) : ChatEntry {
+        override val key: String get() = "day-$day"
+    }
+
+    data class Bubble(val message: Message, val isFirstInGroup: Boolean, val isLastInGroup: Boolean) : ChatEntry {
+        override val key: String get() = "message-${message.id}"
+    }
+}
+
+private const val GROUPING_WINDOW_MINUTES = 5
+private const val GROUPING_WINDOW_MS = GROUPING_WINDOW_MINUTES * 60 * 1000L
+
+private fun buildChatEntries(messages: List<Message>): List<ChatEntry> {
+    if (messages.isEmpty()) return emptyList()
+    val zone = ZoneId.systemDefault()
+    val today = LocalDate.now(zone)
+    // Tie-break same timestamps by id
+    val ordered = messages.sortedWith(compareBy<Message> { it.timestamp }.thenBy { it.id })
+    val days = ordered.map { Instant.ofEpochMilli(it.timestamp).atZone(zone).toLocalDate() }
+    val entries = ArrayList<ChatEntry>(ordered.size + 1)
+    ordered.forEachIndexed { index, message ->
+        val day = days[index]
+        val previous = ordered.getOrNull(index - 1)
+        val next = ordered.getOrNull(index + 1)
+
+        if (days.getOrNull(index - 1) != day) {
+            entries += ChatEntry.DayLabel(day, dayLabel(day, today))
+        }
+
+        val continuesBefore = previous != null && previous.senderId == message.senderId && days.getOrNull(index - 1) == day && message.timestamp - previous.timestamp <= GROUPING_WINDOW_MS
+        val continueAfter = next != null && next.senderId == message.senderId && days.getOrNull(index + 1) == day && next.timestamp - message.timestamp <= GROUPING_WINDOW_MS
+
+        entries += ChatEntry.Bubble(message, !continuesBefore, !continueAfter)
+    }
+    return entries
+}
+
+private fun dayLabel(day: LocalDate, today: LocalDate): String = when {
+    day == today -> "Today"
+    day == today.minusDays(1) -> "Yesterday"
+    day.year == today.year -> day.format(DateTimeFormatter.ofPattern("EEEE d MMMM", Locale.getDefault()))
+    else -> day.format(DateTimeFormatter.ofPattern("d MMMM yyyy", Locale.getDefault()))
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ChatScreen(
@@ -176,6 +230,8 @@ fun ChatScreen(
     val currentUserId = remember { contactRepository.getMyIdentity()?.b32Address ?: PrefsHelper.getUserUuid(context) ?: "" }
 
     var messages by remember { mutableStateOf(emptyList<Message>()) }
+    var isHistoryLoaded by remember { mutableStateOf(false) }
+    val listState = rememberLazyListState()
     // TextField
     var fieldValue by remember { mutableStateOf(TextFieldValue("")) }
     var isLoading by remember { mutableStateOf(false) }
@@ -205,6 +261,7 @@ fun ChatScreen(
     // Load messages on start
     LaunchedEffect(contactId) {
         messages = withContext(Dispatchers.IO) { messageRepository.getMessagesForContact(contactId) }
+        isHistoryLoaded = true
     }
 
     // Listen for incoming I2P messages
@@ -224,6 +281,13 @@ fun ChatScreen(
                     messageRepository.getMessagesForContact(contactId)
                 }
             }
+        }
+    }
+
+    val chatEntries = remember(messages) { buildChatEntries(messages) }
+    LaunchedEffect(chatEntries.size) {
+        if (chatEntries.isNotEmpty() && listState.firstVisibleItemIndex <= 1) {
+            listState.animateScrollToItem(0)
         }
     }
 
@@ -258,20 +322,40 @@ fun ChatScreen(
                 .imePadding(),
             verticalArrangement = Arrangement.SpaceBetween
         ) {
-            LazyColumn(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-                reverseLayout = true
-            ) {
-                items(messages, key = { it.id }) { msg ->
-                    ChatMessage(
-                        message = msg,
-                        settings = customizationSettings,
-                        currentUserId = currentUserId,
-                        isCode = msg.content.startsWith("```") && msg.content.endsWith("```"),
-                        mediaManager = mediaManager,
-                        imageLoader = gifLoader
-                    )
+            if (!isHistoryLoaded) {
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth(),
+                    contentAlignment = Alignment.Center
+                ) {
+                    CircularProgressIndicator(modifier = Modifier.size(24.dp), strokeWidth = 2.dp)
+                }
+            } else if (chatEntries.isEmpty()) {
+                EmptyChatState(contactName, modifier = Modifier.weight(1f))
+            } else {
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier.weight(1f),
+                    contentPadding = PaddingValues(vertical = 4.dp),
+                    reverseLayout = true
+                ) {
+                    items(chatEntries.asReversed(), key = { it.key }) { entry ->
+                        when (entry) {
+                            is ChatEntry.DayLabel -> DaySeparator(entry.label)
+                            is ChatEntry.Bubble -> ChatMessage(
+                                message = entry.message,
+                                settings = customizationSettings,
+                                currentUserId = currentUserId,
+                                isCode = entry.message.content.startsWith("```") && entry.message.content.endsWith("```"),
+                                mediaManager = mediaManager,
+                                imageLoader = gifLoader,
+                                isFirstInGroup = entry.isFirstInGroup,
+                                isLastInGroup = entry.isLastInGroup,
+                                modifier = Modifier.padding(top = if (entry.isFirstInGroup) 10.dp else 2.dp)
+                            )
+                        }
+                    }
                 }
             }
 
@@ -415,8 +499,8 @@ fun ChatScreen(
 // Editor Toolbar
 @Composable
 private fun EditorToolbar(
-   fieldValue: TextFieldValue,
-   onValueChange: (TextFieldValue) -> Unit
+    fieldValue: TextFieldValue,
+    onValueChange: (TextFieldValue) -> Unit
 ) {
     val text = fieldValue.text
     val select = fieldValue.selection
@@ -519,28 +603,78 @@ private fun EditorIconButton(
 }
 
 @Composable
+fun DaySeparator(label: String) {
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 14.dp, bottom = 6.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Surface(
+            shape = RoundedCornerShape(50),
+            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f)
+        ) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
+            )
+        }
+    }
+}
+
+@Composable
+private fun EmptyChatState(contactName: String, modifier: Modifier = Modifier) {
+    Box(modifier = modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            modifier = Modifier.padding(horizontal = 32.dp)
+        ) {
+            Text("No message yet", style = MaterialTheme.typography.titleSmall)
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+                "Say hi to $contactName to start the secret conversation.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center
+            )
+        }
+    }
+}
+
+@Composable
 fun ChatMessage(
+    modifier: Modifier = Modifier,
     message: Message,
     settings: ChatCustomizationSettings,
     currentUserId: String,
     isCode: Boolean = false,
     mediaManager: MediaChunkManager? = null,
-    imageLoader: ImageLoader? = null
+    imageLoader: ImageLoader? = null,
+    isFirstInGroup: Boolean = true,
+    isLastInGroup: Boolean = true
 ) {
     val isSent = message.senderId == currentUserId
     val bubbleColor = if (isSent) settings.sentBubbleColor else settings.receivedBubbleColor
-    val alignment = if (isSent && settings.isSentRightAligned) Alignment.CenterEnd else Alignment.CenterStart
+    val alignEnd = isSent && settings.isSentRightAligned
+    val alignment = if (alignEnd) Alignment.CenterEnd else Alignment.CenterStart
     val isPending = false
+    val onBubble = if (bubbleColor.luminance() < 0.5f) Color.White else Color.Black
+    val edgeCorner = 16.dp
+    val stackCorner = 5.dp
+    val bubbleShape = RoundedCornerShape(
+        topStart = if (!alignEnd && !isFirstInGroup) stackCorner else edgeCorner,
+        topEnd = if (alignEnd && !isFirstInGroup) stackCorner else edgeCorner,
+        bottomStart = if (!alignEnd && !isLastInGroup) stackCorner else edgeCorner,
+        bottomEnd = if (alignEnd && !isLastInGroup) stackCorner else edgeCorner
+    )
 
-    Box(modifier = Modifier.fillMaxWidth(), contentAlignment = alignment) {
+    Box(modifier = modifier.fillMaxWidth(), contentAlignment = alignment) {
         Surface(
-            shape = RoundedCornerShape(
-                topStart = 12.dp,
-                topEnd = 12.dp,
-                bottomStart = if (isSent) 12.dp else 4.dp,
-                bottomEnd = if (isSent) 4.dp else 12.dp
-            ),
+            shape = bubbleShape,
             color = bubbleColor,
+            contentColor = onBubble,
             shadowElevation = 2.dp,
             modifier = Modifier.widthIn(min = 50.dp, max = 280.dp)
         ) {
