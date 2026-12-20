@@ -7,6 +7,7 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -17,139 +18,197 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Router
 import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.example.anonymous.i2p.I2pdDaemon
-import com.example.anonymous.ui.theme.StatusAmber
+import com.example.anonymous.ui.theme.LocalStatusColors
+import kotlinx.coroutines.delay
+import kotlin.time.Duration.Companion.milliseconds
 
-// Phase of I2P stack
-enum class BootPhase { ROUTER, TUNNELS, SAM, SESSION, CONNECTED }
+// I2p start-up
+@Composable
+fun rememberDaemonState(daemon: I2pdDaemon = I2pdDaemon.getInstance(LocalContext.current)): State<I2pdDaemon.DaemonState> {
+    val current = remember(daemon) { mutableStateOf(daemon.getState()) }
+    DisposableEffect(daemon) {
+        val listener = object : I2pdDaemon.DaemonStateListener {
+            override fun onStateChanged(state: I2pdDaemon.DaemonState) {
+                current.value = state
+            }
+
+            override fun onError(error: String, isPermanent: Boolean) {
+                current.value = I2pdDaemon.DaemonState.Error(error, isPermanent)
+            }
+
+            override fun onDiagnostic(message: String) {}
+        }
+        daemon.addListener(listener)
+        onDispose { daemon.removeListener(listener) }
+    }
+    return current
+}
+
+@Composable
+fun rememberBootSeconds(running: Boolean): State<Int> {
+    val seconds = remember { mutableIntStateOf(0) }
+    LaunchedEffect(running) {
+        seconds.intValue = 0
+        while (running) {
+            delay(1_000.milliseconds)
+            seconds.intValue++
+        }
+    }
+    return seconds
+}
+
+enum class BootPhase(val step: Int) { ROUTER(0), TUNNELS(1), NETWORK(2), SESSION(3), CONNECTED(4) }
 
 data class BootUiState(
     val phase: BootPhase = BootPhase.ROUTER,
-    val detail: String? = null,
-    val elapsedSeconds: Int? = null,
-    val patienceHint: Boolean = false,
+    val title: String = "Starting router",
+    val message: String? = null,
     val error: String? = null
 )
 
-fun I2pdDaemon.DaemonState.toBootPhase(): BootPhase = when (this) {
-    I2pdDaemon.DaemonState.BuildingTunnels -> BootPhase.TUNNELS
-    I2pdDaemon.DaemonState.Ready -> BootPhase.SAM
-    else -> BootPhase.ROUTER
+fun I2pdDaemon.DaemonState.toBootState(): BootUiState = when (this) {
+    I2pdDaemon.DaemonState.Idle, I2pdDaemon.DaemonState.Starting -> BootUiState(BootPhase.ROUTER, "Starting router")
+    I2pdDaemon.DaemonState.Reseeding -> BootUiState(phase = BootPhase.NETWORK, title = "Finding other routers", message = "Downloading a list of I2P routers to connect through.")
+    I2pdDaemon.DaemonState.WaitingForNetwork -> BootUiState(phase = BootPhase.NETWORK, title = "Still waiting for the network", message = "This is taking longer than usual. Check your internet connection; " + "I2P keeps retrying on its own")
+    I2pdDaemon.DaemonState.BuildingTunnels -> BootUiState(phase = BootPhase.TUNNELS, title = "Building tunnels", message = "Setting up the encrypted paths your messages travel through.")
+    I2pdDaemon.DaemonState.Ready -> BootUiState(BootPhase.SESSION, "Opening session")
+    is I2pdDaemon.DaemonState.Error -> BootUiState(phase = BootPhase.ROUTER, title = "Router problem", error = message)
 }
 
-fun I2pdDaemon.DaemonState.toBootDetail(): String = when (this) {
-    I2pdDaemon.DaemonState.Idle -> "Starting the router..."
-    I2pdDaemon.DaemonState.Starting -> "Starting the router..."
-    I2pdDaemon.DaemonState.Reseeding -> "Reseeding the network database..."
-    I2pdDaemon.DaemonState.WaitingForNetwork -> "Waiting for the network..."
-    I2pdDaemon.DaemonState.BuildingTunnels -> "Building tunnels..."
-    I2pdDaemon.DaemonState.Ready -> "Router ready"
-    is I2pdDaemon.DaemonState.Error -> message
-}
+fun BootUiState.advance(next: BootUiState): BootUiState = if (next.phase.step >= phase.step || next.error != null) next else this
 
-private val BOOT_STEPS = listOf(
-    "I2P router" to BootPhase.TUNNELS,
-    "Building tunnels" to BootPhase.SAM,
-    "SAM bridge" to BootPhase.SESSION,
-    "Opening session" to BootPhase.CONNECTED
-)
+private const val ELAPSED_AFTER_SECONDS = 10
+private const val HINT_AFTER_SECONDS = 45
+private const val BOOT_STEPS = 4
 
 @Composable
-fun BootStepsList(state: BootUiState, modifier: Modifier = Modifier) {
-    Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(14.dp)) {
-        BOOT_STEPS.forEachIndexed { index, (label, doneAt) ->
-            val pDoneAt = if (index == 0) BootPhase.ROUTER else BOOT_STEPS[index -1].second
-            val done = state.phase.ordinal >= doneAt.ordinal
-            val active = !done && state.phase.ordinal >= pDoneAt.ordinal
-
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                when {
-                    done -> Surface(
-                        shape = CircleShape,
-                        color = MaterialTheme.colorScheme.primaryContainer,
-                        modifier = Modifier.size(30.dp)
-                    ) {
-                        Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
-                            Icon(Icons.Default.CheckCircle, contentDescription = null, tint = MaterialTheme.colorScheme.onPrimaryContainer, modifier = Modifier.size(20.dp))
-                        }
-                    }
-                    active -> CircularProgressIndicator(
-                        modifier = Modifier.size(30.dp).padding(5.dp),
-                        strokeWidth = 2.dp,
-                        color = MaterialTheme.colorScheme.primary
-                    )
-                    else -> Surface(
-                        shape = CircleShape,
-                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                        modifier = Modifier.size(30.dp)
-                    ) {
-                        Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
-                            Box(
-                                modifier = Modifier
-                                    .size(8.dp)
-                                    .background(MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f), CircleShape)
-                            )
-                        }
-                    }
-                }
-
-                Spacer(modifier = Modifier.size(14.dp))
-
-                Column {
-                    Text(text = label, style = MaterialTheme.typography.bodyMedium, color = if (done || active) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant)
-                    if (active && !state.detail.isNullOrBlank()) {
-                        Spacer(modifier = Modifier.height(2.dp))
-                        Text(text = state.detail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                }
+fun I2pBootPanel(
+    state: BootUiState,
+    modifier: Modifier = Modifier,
+    elapsedSeconds: Int? = null,
+    onRetry: (() -> Unit)? = null
+) {
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        BootMark(state)
+        Spacer(modifier = Modifier.height(24.dp))
+        Text(text = state.title, style = MaterialTheme.typography.titleMedium, textAlign = TextAlign.Center)
+        val detail = state.error ?: state.message
+        if (!detail.isNullOrBlank()) {
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+                text = detail,
+                style = MaterialTheme.typography.bodyMedium,
+                color = if (state.error != null) {
+                    MaterialTheme.colorScheme.error
+                } else {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                },
+                textAlign = TextAlign.Center
+            )
+        }
+        if (state.error == null) {
+            Spacer(modifier = Modifier.height(28.dp))
+            BootPhaseTrack(state.phase)
+            val seconds = elapsedSeconds ?: 0
+            if (seconds >= ELAPSED_AFTER_SECONDS) {
+                Spacer(modifier = Modifier.height(14.dp))
+                Text(text = formatElapsed(seconds), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            if (seconds >= HINT_AFTER_SECONDS) {
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = "The first start can take a few minutes. Keep the app open.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = TextAlign.Center
+                )
+            }
+        } else if (onRetry != null) {
+            Spacer(modifier = Modifier.height(24.dp))
+            Button(onClick = onRetry, shape = MaterialTheme.shapes.large) {
+                Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.size(8.dp))
+                Text("Retry")
             }
         }
     }
 }
 
 @Composable
-fun BootMark(modifier: Modifier = Modifier, size: Int = 90) {
+fun BootMark(state: BootUiState, modifier: Modifier = Modifier) {
+    val status = LocalStatusColors.current
+    val (icon, tint) = when {
+        state.error != null -> Icons.Default.ErrorOutline to status.offline
+        state.phase == BootPhase.CONNECTED -> Icons.Default.Check to status.online
+        else -> Icons.Default.Router to MaterialTheme.colorScheme.onSurfaceVariant
+    }
+    val working = state.error == null && state.phase != BootPhase.CONNECTED
     val transition = rememberInfiniteTransition(label = "bootMark")
-    val breathe by transition.animateFloat(
-        initialValue = 0.94f,
-        targetValue = 1.06f,
+    val ripple by transition.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
         animationSpec = infiniteRepeatable(
-            animation = tween(1400),
-            repeatMode = RepeatMode.Reverse
+            animation = tween(2000, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart
         ),
-        label = "breathe"
+        label = "ripple"
     )
 
-    Surface(
-        shape = CircleShape,
-        color = MaterialTheme.colorScheme.primaryContainer,
-        modifier = modifier.size(size.dp).scale(breathe)
-    ) {
-        Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
-            Icon(Icons.Default.Router, contentDescription = null, tint = MaterialTheme.colorScheme.onPrimaryContainer, modifier = Modifier.size((size*0.44f).dp))
+    Box(modifier = modifier.size(88.dp), contentAlignment = Alignment.Center) {
+        if (working) {
+            Box(
+                modifier = Modifier
+                    .size(56.dp + 32.dp * ripple)
+                    .border(
+                        width = 1.dp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = (1f - ripple) * 0.45f),
+                        shape = CircleShape
+                    )
+            )
+        }
+        Box(
+            modifier = Modifier
+                .size(56.dp)
+                .background(MaterialTheme.colorScheme.surfaceContainerHigh, CircleShape),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                modifier = Modifier.size(26.dp),
+                tint = tint
+            )
         }
     }
 }
@@ -158,7 +217,7 @@ fun BootMark(modifier: Modifier = Modifier, size: Int = 90) {
 fun I2pBootScreen(
     state: BootUiState,
     modifier: Modifier = Modifier,
-    title: String = "Connecting to the I2P network",
+    elapsedSeconds: Int? = null,
     onRetry: (() -> Unit)? = null
 ) {
     Box(
@@ -167,51 +226,51 @@ fun I2pBootScreen(
             .background(MaterialTheme.colorScheme.background),
         contentAlignment = Alignment.Center
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 32.dp),
-            horizontalAlignment = Alignment.CenterHorizontally
-        ) {
-            BootMark()
-            Spacer(modifier = Modifier.height(28.dp))
-            Text(text = title, style = MaterialTheme.typography.titleLarge, textAlign = TextAlign.Center)
-            if (state.error != null) {
-                Spacer(modifier = Modifier.height(8.dp))
-                Text(text = state.error, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.error, textAlign = TextAlign.Center)
-                if (onRetry != null) {
-                    Spacer(modifier = Modifier.height(20.dp))
-                    Button(onClick = onRetry, shape = MaterialTheme.shapes.medium) {
-                        Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(modifier = Modifier.size(8.dp))
-                        Text("Retry")
-                    }
-                }
-            } else {
-                state.detail?.let {
-                    if (it.isNotBlank()) {
-                        Spacer(modifier = Modifier.height(8.dp))
-                        Text(text = it, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center)
-                    }
-                }
-                Spacer(modifier = Modifier.height(32.dp))
-                Surface(
-                    shape = RoundedCornerShape(24.dp),
-                    color = MaterialTheme.colorScheme.surfaceContainerLow,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Column(modifier = Modifier.padding(horizontal = 20.dp, vertical = 22.dp)) {
-                        BootStepsList(state)
-                        if (state.elapsedSeconds != null) {
-                            Spacer(modifier = Modifier.height(18.dp))
-                            Text(text = formatElapsed(state.elapsedSeconds), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
-                        if (state.patienceHint) {
-                            Spacer(modifier = Modifier.height(6.dp))
-                            Text(text = "First launch takes a few minutes - the router builds its tunnels once and reuses them afterwards.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
-                    }
-                }
+        I2pBootPanel(
+            state = state,
+            modifier = Modifier.padding(horizontal = 32.dp),
+            elapsedSeconds = elapsedSeconds,
+            onRetry = onRetry
+        )
+    }
+}
+
+@Composable
+fun BootPhaseTrack(phase: BootPhase, modifier: Modifier = Modifier) {
+    val done = phase == BootPhase.CONNECTED
+    val active = phase.step.coerceIn(0, BOOT_STEPS - 1)
+    val transition = rememberInfiniteTransition(label = "bootTrack")
+    val pulse by transition.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(800, easing = LinearEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "pulse"
+    )
+    val filled = MaterialTheme.colorScheme.onSurface
+    val pending = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f)
+
+    Row(modifier = modifier.width(168.dp), verticalAlignment = Alignment.CenterVertically) {
+        repeat(BOOT_STEPS) { index ->
+            val reached = done || index < active
+            val current = !done && index == active
+            Box(
+                modifier = Modifier
+                    .size(if (current) 12.dp else 8.dp)
+                    .background(
+                        color = if (reached || current) filled.copy(alpha = if (current) pulse else 1f) else pending,
+                        shape = CircleShape
+                    )
+            )
+            if (index < BOOT_STEPS - 1) {
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(2.dp)
+                        .background(color = if (reached) filled else pending)
+                )
             }
         }
     }
@@ -220,7 +279,7 @@ fun I2pBootScreen(
 private fun formatElapsed(seconds: Int): String {
     val m = seconds / 60
     val s = seconds % 60
-    return if (m > 0) "${m}m ${s}s elapsed" else "${s}s elapsed"
+    return if (m == 0) "${s}s" else "${m}m ${s}s"
 }
 
 @Composable
@@ -236,17 +295,24 @@ fun ErrorState(
     Column(
         modifier = modifier
             .fillMaxSize()
+            .padding(horizontal = 32.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center
     ) {
-        Surface(
-            shape = CircleShape,
-            color = MaterialTheme.colorScheme.errorContainer,
-            modifier = Modifier.size(72.dp)
+        Box(
+            modifier = Modifier
+                .size(64.dp)
+                .background(MaterialTheme.colorScheme.errorContainer, CircleShape),
+            contentAlignment = Alignment.Center
         ) {
-            Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
-                Icon(Icons.Default.ErrorOutline, contentDescription = null, tint = MaterialTheme.colorScheme.onErrorContainer, modifier = Modifier.size(32.dp))
-            }
+            Icon(
+                imageVector = Icons.Default.ErrorOutline,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onErrorContainer,
+                modifier = Modifier.size(28.dp)
+            )
         }
-        Spacer(modifier = Modifier.height(24.dp))
+        Spacer(modifier = Modifier.height(20.dp))
         Text(text = title, style = MaterialTheme.typography.titleLarge, textAlign = TextAlign.Center)
         Spacer(modifier = Modifier.height(8.dp))
         Text(text = message, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center)
@@ -254,20 +320,14 @@ fun ErrorState(
             Spacer(modifier = Modifier.height(28.dp))
             Button(
                 onClick = onRetry,
-                shape = MaterialTheme.shapes.medium,
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = MaterialTheme.colorScheme.primary,
-                    contentColor = MaterialTheme.colorScheme.onPrimary
-                )
+                shape = MaterialTheme.shapes.large
             ) {
-                Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
-                Spacer(modifier = Modifier.size(8.dp))
                 Text(retryLabel)
             }
         }
         if (onSecondary != null && secondaryLabel != null) {
             TextButton(onClick = onSecondary) {
-                Text(text = secondaryLabel, color = MaterialTheme.colorScheme.primary)
+                Text(text = secondaryLabel)
             }
         }
     }
@@ -278,7 +338,9 @@ fun EmptyState(
     icon: ImageVector,
     title: String,
     message: String,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    actionLabel: String? = null,
+    onAction: (() -> Unit)? = null
 ) {
     Column(
         modifier = modifier
@@ -287,19 +349,66 @@ fun EmptyState(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center
     ) {
-        Surface(
-            shape = CircleShape,
-            color = MaterialTheme.colorScheme.primaryContainer,
-            modifier = Modifier.size(76.dp)
+        Box(
+            modifier = Modifier
+                .size(64.dp)
+                .background(MaterialTheme.colorScheme.surfaceContainerHigh, CircleShape),
+            contentAlignment = Alignment.Center
         ) {
-            Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
-                Icon(icon, contentDescription = null, tint = MaterialTheme.colorScheme.onPrimaryContainer, modifier = Modifier.size(32.dp))
-            }
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(28.dp)
+            )
         }
         Spacer(modifier = Modifier.height(20.dp))
-        Text(text = title, style = MaterialTheme.typography.titleMedium)
-        Spacer(modifier = Modifier.height(6.dp))
-        Text(text = message, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center)
+        Text(
+            text = title,
+            style = MaterialTheme.typography.titleMedium,
+            textAlign = TextAlign.Center
+        )
+        Spacer(modifier = Modifier.height(8.dp))
+        Text(
+            text = message,
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            textAlign = TextAlign.Center
+        )
+        if (actionLabel != null && onAction != null) {
+            Spacer(modifier = Modifier.height(24.dp))
+            Button(onClick = onAction, shape = MaterialTheme.shapes.large) {
+                Text(text = actionLabel)
+            }
+        }
+    }
+}
+
+enum class LinkStatus { Online, Connecting, Offline }
+
+@Composable
+fun StatusDot(status: LinkStatus, modifier: Modifier = Modifier, size: Dp = 10.dp) {
+    val statusColor = LocalStatusColors.current
+    val color = when (status) {
+        LinkStatus.Online -> statusColor.online
+        LinkStatus.Connecting -> statusColor.connecting
+        LinkStatus.Offline -> statusColor.offline
+    }
+    val transition = rememberInfiniteTransition(label = "statusDot")
+    val pulse by transition.animateFloat(
+        initialValue = 0.3f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(900, easing = LinearEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "pulse"
+    )
+    Box(modifier = modifier.size(size * 2), contentAlignment = Alignment.Center) {
+        if (status == LinkStatus.Connecting) {
+            Box(modifier = Modifier.size(size * 2).background(color.copy(alpha = pulse * 0.35f), CircleShape))
+        }
+        Box(modifier = Modifier.size(size).background(color, CircleShape))
     }
 }
 
@@ -309,35 +418,64 @@ fun RouterStatusDot(
     connecting: Boolean,
     modifier: Modifier = Modifier
 ) {
-    val color = when {
-        connected -> MaterialTheme.colorScheme.primary
-        connecting -> StatusAmber
-        else -> MaterialTheme.colorScheme.error
-    }
-    val transition = rememberInfiniteTransition(label = "statusDot")
-    val pulse by transition.animateFloat(
-        initialValue = 0.25f,
-        targetValue = 0.7f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(900, easing = LinearEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "pulse"
+    StatusDot(
+        status = when {
+            connected -> LinkStatus.Online
+            connecting -> LinkStatus.Connecting
+            else -> LinkStatus.Offline
+        },
+        modifier = modifier
     )
+}
 
-    Box(contentAlignment = Alignment.Center, modifier = modifier.size(14.dp)) {
-        if (connecting) {
-            Box(
-                modifier = Modifier
-                    .size(14.dp)
-                    .scale(1f + pulse * 0.4f)
-                    .background(color.copy(alpha = 0.35f), CircleShape)
+@Composable
+fun Monogram(
+    name: String,
+    modifier: Modifier = Modifier,
+    size: Dp = 44.dp
+) {
+    val letter = name.firstOrNull() { it.isLetterOrDigit() }?.uppercaseChar()?.toString() ?: "#"
+    Box(
+        modifier = modifier
+            .size(size)
+            .background(MaterialTheme.colorScheme.surfaceContainerHighest, CircleShape),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = letter,
+            style = if (size >= 44.dp) MaterialTheme.typography.titleMedium else MaterialTheme.typography.titleSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+    }
+}
+
+@Composable
+fun Pill(
+    text: String,
+    modifier: Modifier = Modifier,
+    emphasised: Boolean = false
+) {
+    Box(
+        modifier = modifier
+            .background(
+                color = if (emphasised) {
+                    MaterialTheme.colorScheme.onSurface
+                } else {
+                    MaterialTheme.colorScheme.surfaceContainerHighest
+                },
+                shape = CircleShape
             )
-        }
-        Box(
-            modifier = Modifier
-                .size(8.dp)
-                .background(color, CircleShape)
+            .padding(horizontal = 10.dp, vertical = 3.dp)
+    ) {
+        Text(
+            text = text,
+            style = MaterialTheme.typography.labelSmall,
+            color = if (emphasised) {
+                MaterialTheme.colorScheme.surface
+            } else {
+                MaterialTheme.colorScheme.onSurfaceVariant
+            },
+            maxLines = 1
         )
     }
 }
