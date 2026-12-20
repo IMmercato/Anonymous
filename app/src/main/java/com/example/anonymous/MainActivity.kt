@@ -10,11 +10,13 @@ import android.os.PowerManager
 import android.provider.Settings
 import android.util.Log
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.RequiresApi
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -24,6 +26,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
@@ -33,16 +36,20 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.core.content.edit
+import androidx.core.net.toUri
 import androidx.navigation.NavHostController
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
+import com.example.anonymous.community.CommunityHostService
 import com.example.anonymous.controller.Controller
 import com.example.anonymous.datastore.ChatCustomizationSettings
 import com.example.anonymous.datastore.CommunityCustomizationSettings
@@ -51,16 +58,17 @@ import com.example.anonymous.datastore.getCommunityCustomizationSettings
 import com.example.anonymous.i2p.I2pdService
 import com.example.anonymous.i2p.SAMClient
 import com.example.anonymous.messaging.MessageManager
+import com.example.anonymous.network.model.Community
 import com.example.anonymous.network.model.Contact
+import com.example.anonymous.repository.CommunityRepository
+import com.example.anonymous.ui.components.ErrorState
+import com.example.anonymous.ui.components.RouterStatusDot
 import com.example.anonymous.ui.theme.AnonymousTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import androidx.core.net.toUri
-import com.example.anonymous.community.CommunityHostService
-import com.example.anonymous.network.model.Community
-import com.example.anonymous.repository.CommunityRepository
+import kotlin.time.Duration.Companion.milliseconds
 
 class MainActivity : ComponentActivity() {
 
@@ -80,7 +88,10 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
 
         window.isFrameRatePowerSavingsBalanced = false
-        enableEdgeToEdge()
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
+        )
 
         requestBatteryOptimizationExemption()
         requestNotificationPermissionThenStartService()
@@ -169,7 +180,6 @@ private fun markGuideSeen(context: Context) {
         .edit { putBoolean(KEY_GUIDE_SEEN, true) }
 }
 
-
 @Composable
 fun SplashScreen(navController: NavHostController) {
     val context = LocalContext.current
@@ -181,19 +191,19 @@ fun SplashScreen(navController: NavHostController) {
     var showButton by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
-        delay(1500)
+        delay(1500.milliseconds)
         showLogo = false
-        delay(1000)
+        delay(1000.milliseconds)
         showSlogan = true
-        delay(500)
+        delay(500.milliseconds)
         showText = true
-        delay(1000)
+        delay(1000.milliseconds)
         showButton = true
     }
 
     LaunchedEffect(showButton) {
         if (showButton) {
-            delay(500)
+            delay(500.milliseconds)
             val identityFileName = "qr_identity.png"
             val identityBitmap = withContext(Dispatchers.IO) {
                 Controller.checkIdentityExists(context, identityFileName)
@@ -346,7 +356,7 @@ fun MainScreen(navController: NavHostController) {
 
         var attempts = 0
         while (attempts < 60) {
-            delay(2000)
+            delay(2000.milliseconds)
             val ok = withContext(Dispatchers.IO) {
                 try { samClient.connect() } catch (_: Exception) { false }
             }
@@ -381,6 +391,7 @@ fun MainScreen(navController: NavHostController) {
             MessageManager.ConnectionState.Connected -> {
                 isConnecting = false
                 connectionError = null
+                hasConnectedOnce = true
             }
             MessageManager.ConnectionState.Disconnected -> {
                 if (hasConnectedOnce) {
@@ -411,17 +422,20 @@ fun MainScreen(navController: NavHostController) {
             }
         }
         connectionError != null -> {
-            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Text("Failed to connect", color = Color.Red)
-                    Spacer(modifier = Modifier.height(8.dp))
-                    Button(onClick = {
-                        retryKey++
-                    }) {
-                        Text("Retry")
+            val needsReregister = connectionError!!.contains("re-register", ignoreCase = true)
+            ErrorState(
+                title = "Couldn't reach the I2P network",
+                message = connectionError!!,
+                onRetry = { retryKey++ },
+                onSecondary = if (needsReregister) {
+                    {
+                        navController.navigate("registration") {
+                            popUpTo("main") { inclusive = true }
+                        }
                     }
-                }
-            }
+                } else null,
+                secondaryLabel = if (needsReregister) "Go to registration" else null
+            )
         }
         else -> {
             if (showGuide) {
@@ -460,12 +474,23 @@ fun MainScreen(navController: NavHostController) {
                     modifier = Modifier.fillMaxSize(),
                     topBar = {
                         TopAppBar(
-                            title = { Text("Anonymous") },
+                            title = {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Text("Anonymous")
+                                    RouterStatusDot(
+                                        connected = connectionState == MessageManager.ConnectionState.Connected,
+                                        connecting = connectionState == MessageManager.ConnectionState.Connecting
+                                    )
+                                }
+                            },
                             actions = {
                                 IconButton(onClick = {
                                     iconScale = 1.2f
                                     coroutineScope.launch {
-                                        delay(200)
+                                        delay(200.milliseconds)
                                         iconScale = 1f
                                     }
                                     if (accountIcon == Icons.Default.Person) {
@@ -483,46 +508,14 @@ fun MainScreen(navController: NavHostController) {
                         )
                     },
                     bottomBar = {
-                        BottomAppBar {
-                            IconButton(onClick = { selectedTab.value = Icons.Default.Home },
-                                modifier = Modifier.weight(1f)) {
-                                Icon(Icons.Default.Home, contentDescription = "Home",
-                                    modifier = Modifier.size(26.dp),
-                                    tint = if (selectedTab.value == Icons.Default.Home) Color.White else Color.DarkGray)
-                            }
-                            IconButton(onClick = { selectedTab.value = Icons.Default.Search },
-                                modifier = Modifier.weight(1f)) {
-                                Icon(Icons.Default.Search, contentDescription = "Search",
-                                    modifier = Modifier.size(26.dp),
-                                    tint = if (selectedTab.value == Icons.Default.Search) Color.White else Color.DarkGray)
-                            }
-                            Box(modifier = Modifier.weight(1f).padding(16.dp),
-                                contentAlignment = Alignment.Center) {
-                                IconButton(onClick = { selectedTab.value = Icons.Default.Add }) {
-                                    Icon(Icons.Default.Add, contentDescription = "Add",
-                                        tint = if (selectedTab.value == Icons.Default.Add) Color.White else Color.Gray)
-                                }
-                            }
-                            IconButton(onClick = { selectedTab.value = Icons.Default.PlayArrow },
-                                modifier = Modifier.weight(1f)) {
-                                Icon(Icons.Default.PlayArrow, contentDescription = "User",
-                                    modifier = Modifier.size(26.dp),
-                                    tint = if (selectedTab.value == Icons.Default.PlayArrow) Color.White else Color.DarkGray)
-                            }
-                            IconButton(onClick = { selectedTab.value = Icons.Default.Person },
-                                modifier = Modifier.weight(1f)) {
-                                Icon(Icons.Default.Person, contentDescription = "Settings",
-                                    modifier = Modifier.size(26.dp),
-                                    tint = if (selectedTab.value == Icons.Default.Person) Color.White else Color.DarkGray)
-                            }
-                        }
+                        MainNavigationBar(
+                            selectedTab = selectedTab.value,
+                            onSelect = { selectedTab.value = it }
+                        )
                     }
                 ) { innerPadding ->
-                    Column(
-                        modifier = Modifier.fillMaxSize().padding(innerPadding),
-                        verticalArrangement = Arrangement.Center,
-                        horizontalAlignment = Alignment.CenterHorizontally
-                    ) {
+                    Box(
+                        modifier = Modifier.fillMaxSize().padding(innerPadding)) {
                         when (selectedTab.value) {
                             Icons.Default.Home -> HomeScreen(
                                 isCommunity = showCustomHome,
@@ -543,6 +536,106 @@ fun MainScreen(navController: NavHostController) {
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun MainNavigationBar(
+    selectedTab: ImageVector,
+    onSelect: (ImageVector) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    NavigationBar(
+        modifier = modifier,
+        containerColor = MaterialTheme.colorScheme.surfaceContainer,
+        tonalElevation = 0.dp
+    ) {
+        NavTab(
+            icon = Icons.Default.Home,
+            contentDescription = "Chats",
+            selected = selectedTab == Icons.Default.Home,
+            onSelect = onSelect,
+            modifier = Modifier.weight(1f)
+        )
+        NavTab(
+            icon = Icons.Default.Search,
+            contentDescription = "Search",
+            selected = selectedTab == Icons.Default.Search,
+            onSelect = onSelect,
+            modifier = Modifier.weight(1f)
+        )
+        NavTab(
+            icon = Icons.Default.Add,
+            contentDescription = "Post",
+            selected = selectedTab == Icons.Default.Add,
+            onSelect = onSelect,
+            modifier = Modifier.weight(1f)
+        )
+        NavTab(
+            icon = Icons.Default.PlayArrow,
+            contentDescription = "Feed",
+            selected = selectedTab == Icons.Default.PlayArrow,
+            onSelect = onSelect,
+            modifier = Modifier.weight(1f)
+        )
+        NavTab(
+            icon = Icons.Default.Person,
+            contentDescription = "Settings",
+            selected = selectedTab == Icons.Default.Person,
+            onSelect = onSelect,
+            modifier = Modifier.weight(1f)
+        )
+    }
+}
+
+@Composable
+private fun NavTab(
+    icon: ImageVector,
+    contentDescription: String,
+    selected: Boolean,
+    onSelect: (ImageVector) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val tint by animateColorAsState(
+        targetValue = if (selected) MaterialTheme.colorScheme.onSurface
+        else MaterialTheme.colorScheme.onSurfaceVariant,
+        animationSpec = tween(200),
+        label = "navTint"
+    )
+    val circle by animateFloatAsState(
+        targetValue = if (selected) 1f else 0f,
+        animationSpec = tween(220),
+        label = "navCircle"
+    )
+
+    Box(
+        modifier = modifier
+            .selectable(
+                selected = selected,
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                role = Role.Tab,
+                onClick = { onSelect(icon) }
+            ),
+        contentAlignment = Alignment.Center
+    ) {
+        Box(
+            modifier = Modifier
+                .size(44.dp)
+                .scale(0.82f + 0.18f * circle)
+                .background(
+                    color = MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = circle),
+                    shape = CircleShape
+                ),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = contentDescription,
+                modifier = Modifier.size(26.dp),
+                tint = tint
+            )
         }
     }
 }
