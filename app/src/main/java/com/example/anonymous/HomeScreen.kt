@@ -1,23 +1,53 @@
 package com.example.anonymous
 
 import android.widget.Toast
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.AccountCircle
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Groups
 import androidx.compose.material.icons.filled.MoreVert
-import androidx.compose.material3.*
-import androidx.compose.runtime.*
+import androidx.compose.material.icons.filled.PersonAdd
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.FloatingActionButton
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TextField
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import com.example.anonymous.community.CommunityInvite
 import com.example.anonymous.community.createCommunity
 import com.example.anonymous.community.joinCommunity
@@ -25,6 +55,9 @@ import com.example.anonymous.network.model.Community
 import com.example.anonymous.network.model.Contact
 import com.example.anonymous.repository.CommunityRepository
 import com.example.anonymous.repository.ContactRepository
+import com.example.anonymous.ui.components.EmptyState
+import com.example.anonymous.ui.components.Monogram
+import com.example.anonymous.ui.components.Pill
 import kotlinx.coroutines.launch
 
 @Composable
@@ -39,7 +72,8 @@ fun HomeScreen(
     val communityRepository = remember { CommunityRepository.getInstance(context) }
 
     val contacts by contactRepository.getContactsFlow().collectAsState(initial = emptyList())
-    val communities by communityRepository.getCommunitiesFlow().collectAsState(initial = emptyList())
+    val communities by communityRepository.getCommunitiesFlow()
+        .collectAsState(initial = emptyList())
 
     var showNewContactDialog by remember { mutableStateOf(false) }
     var showCreateCommunityDialog by remember { mutableStateOf(false) }
@@ -53,12 +87,19 @@ fun HomeScreen(
     var tempName by remember { mutableStateOf("") }
 
     Scaffold(
+        containerColor = MaterialTheme.colorScheme.background,
+        contentWindowInsets = WindowInsets(0, 0, 0, 0),
         floatingActionButton = {
             Box {
-                FloatingActionButton(onClick = {
-                    if (isCommunity) showCommunityMenu = true
-                    else showNewContactDialog = true
-                }) {
+                FloatingActionButton(
+                    onClick = {
+                        if (isCommunity) showCommunityMenu = true
+                        else showNewContactDialog = true
+                    },
+                    shape = CircleShape,
+                    containerColor = MaterialTheme.colorScheme.onSurface,
+                    contentColor = MaterialTheme.colorScheme.surface
+                ) {
                     Icon(Icons.Default.Add, contentDescription = "Add")
                 }
                 DropdownMenu(
@@ -110,7 +151,7 @@ fun HomeScreen(
     if (showCreateCommunityDialog) {
         CreateCommunityDialog(
             onDismiss = { showCreateCommunityDialog = false },
-            onCreate = {name ->
+            onCreate = { name ->
                 showCreateCommunityDialog = false
                 coroutineScope.launch {
                     val result = createCommunity(context, name)
@@ -118,7 +159,11 @@ fun HomeScreen(
                         Toast.makeText(context, "Community created!", Toast.LENGTH_SHORT).show()
                         onOpenCommunity(result.getOrThrow())
                     } else {
-                        Toast.makeText(context, "Failed: ${result.exceptionOrNull()?.message}", Toast.LENGTH_LONG).show()
+                        Toast.makeText(
+                            context,
+                            "Failed: ${result.exceptionOrNull()?.message}",
+                            Toast.LENGTH_LONG
+                        ).show()
                     }
                 }
             }
@@ -149,10 +194,15 @@ fun HomeScreen(
                     if (result.isSuccess) {
                         val (community, tempClient) = result.getOrThrow()
                         tempClient.disconnect()
-                        Toast.makeText(context, "Joined ${community.name}!", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(context, "Joined ${community.name}!", Toast.LENGTH_SHORT)
+                            .show()
                         onOpenCommunity(community)
                     } else {
-                        Toast.makeText(context, "Join failed: ${result.exceptionOrNull()?.message}", Toast.LENGTH_LONG).show()
+                        Toast.makeText(
+                            context,
+                            "Join failed: ${result.exceptionOrNull()?.message}",
+                            Toast.LENGTH_LONG
+                        ).show()
                     }
                 }
             }
@@ -253,7 +303,10 @@ private fun CreateCommunityDialog(
         title = { Text("Create Community") },
         text = {
             Column {
-                Text("Choose a name for your community. You will be the host.", style = MaterialTheme.typography.bodyMedium)
+                Text(
+                    "Choose a name for your community. You will be the host.",
+                    style = MaterialTheme.typography.bodyMedium
+                )
                 Spacer(modifier = Modifier.height(12.dp))
                 TextField(
                     value = name,
@@ -281,17 +334,32 @@ private fun JoinCommunityDialog(
     onDismiss: () -> Unit,
     onJoin: (invite: String) -> Unit
 ) {
-    var uri by remember { mutableStateOf("") }
+    var link by remember { mutableStateOf("") }
 
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("Join Community") },
         text = {
             Column {
-                Text("Scan the invite QR:", style = MaterialTheme.typography.bodyMedium)
+                Text("Paste an invite link:", style = MaterialTheme.typography.bodyMedium)
+                Spacer(modifier = Modifier.height(12.dp))
+                OutlinedTextField(
+                    value = link,
+                    onValueChange = { link = it.trim() },
+                    label = { Text("Invite link") },
+                    placeholder = { Text("anonymous-community://...") },
+                    singleLine = false,
+                    minLines = 2,
+                    modifier = Modifier.fillMaxWidth()
+                )
             }
         },
-        confirmButton = {},
+        confirmButton = {
+            TextButton(
+                onClick = { onJoin(link) },
+                enabled = link.startsWith("anonymous-community://")
+            ) { Text("Join") }
+        },
         dismissButton = {
             TextButton(onClick = onDismiss) { Text("Cancel") }
         }
@@ -304,19 +372,12 @@ private fun CommunityList(
     onOpenCommunity: (Community) -> Unit
 ) {
     if (communities.isEmpty()) {
-        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                Text("No communities yet", style = MaterialTheme.typography.bodyLarge)
-                Spacer(modifier = Modifier.height(8.dp))
-                Text(
-                    "Tap + to create one or join via an invite.",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f),
-                    textAlign = TextAlign.Center,
-                    modifier = Modifier.padding(horizontal = 32.dp)
-                )
-            }
-        }
+        EmptyState(
+            icon = Icons.Default.Groups,
+            title = "No communities yet",
+            message = "Tap + to create one or join via an invite.",
+            modifier = Modifier.padding(96.dp)
+        )
         return
     }
     LazyColumn(
@@ -324,44 +385,44 @@ private fun CommunityList(
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
-        items(communities) { community ->
-            ElevatedCard(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(150.dp)
-                    .clickable(
-                        indication = null,
-                        interactionSource = remember { MutableInteractionSource() }
-                    ) { onOpenCommunity(community) },
-                colors = CardDefaults.elevatedCardColors(
-                    containerColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.15f)
-                ),
-                elevation = CardDefaults.cardElevation(defaultElevation = 8.dp)
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(16.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = community.name,
-                            style = MaterialTheme.typography.headlineMedium,
-                            color = MaterialTheme.colorScheme.primary
-                        )
-                        Spacer(Modifier.height(8.dp))
-                        Text(
-                            text = community.b32Address.take(20) + "...",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f)
-                        )
-                    }
-                    if (community.isCreator) {
-                        Badge(containerColor = MaterialTheme.colorScheme.secondary) { Text("Host", fontSize = 10.sp) }
-                    }
-                }
-            }
+        items(communities, key = { it.b32Address }) { community ->
+            CommunityCard(community = community, onClick = { onOpenCommunity(community) })
+        }
+    }
+}
+
+@Composable
+private fun CommunityCard(
+    community: Community,
+    onClick: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(MaterialTheme.shapes.large)
+            .background(MaterialTheme.colorScheme.surfaceContainer)
+            .clickable(onClick = onClick)
+            .padding(16.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = community.name,
+                style = MaterialTheme.typography.titleMedium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Spacer(Modifier.height(2.dp))
+            Text(
+                text = shortAddress(community.b32Address),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+        if (community.isCreator) {
+            Pill(text = "Host", emphasised = true)
         }
     }
 }
@@ -375,91 +436,103 @@ private fun ContactList(
     onReportClick: (Contact) -> Unit
 ) {
     if (contacts.isEmpty()) {
-        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                Text("No Contacts yet", style = MaterialTheme.typography.bodyLarge)
-                Spacer(modifier = Modifier.height(8.dp))
-                Text(
-                    "Tap + to add your friends.",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f),
-                    textAlign = TextAlign.Center,
-                    modifier = Modifier.padding(horizontal = 32.dp)
-                )
-            }
-        }
+        EmptyState(
+            icon = Icons.Default.PersonAdd,
+            title = "No contact yet",
+            message = "Tap + to add your friends.",
+            modifier = Modifier.padding(bottom = 96.dp)
+        )
         return
     }
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
-        items(contacts) { contact ->
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable(
-                        indication = null,
-                        interactionSource = remember { MutableInteractionSource() }
-                    ) { onOpenChat(contact) }
-                    .padding(16.dp),
-                verticalAlignment = Alignment.CenterVertically
+        items(contacts, key = { it.b32Address }) { contact ->
+            ContactRow(
+                contact = contact,
+                onClick = { onOpenChat(contact) },
+                onEdit = { onEditClick(contact) },
+                onDelete = { onDeleteClick(contact) },
+                onReport = { onReportClick(contact) }
+            )
+        }
+    }
+}
+
+@Composable
+private fun ContactRow(
+    contact: Contact,
+    onClick: () -> Unit,
+    onEdit: (Contact) -> Unit,
+    onDelete: (Contact) -> Unit,
+    onReport: (Contact) -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(MaterialTheme.shapes.large)
+            .clickable(onClick = onClick)
+            .padding(16.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Monogram(name = contact.name)
+        Spacer(Modifier.width(16.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = contact.name,
+                style = MaterialTheme.typography.bodyLarge,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Spacer(modifier = Modifier.height(2.dp))
+            Text(
+                text = contact.lastMessage ?: "No messages yet",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+        Box {
+            var expanded by remember { mutableStateOf(false) }
+            IconButton(onClick = { expanded = true }) {
+                Icon(Icons.Default.MoreVert, contentDescription = "Options for ${contact.name}")
+            }
+
+            DropdownMenu(
+                expanded = expanded,
+                onDismissRequest = { expanded = false }
             ) {
-                Icon(
-                    imageVector = Icons.Default.AccountCircle,
-                    contentDescription = null,
-                    modifier = Modifier.size(48.dp)
+                DropdownMenuItem(
+                    text = { Text("Edit Name") },
+                    onClick = {
+                        onEdit(contact)
+                        expanded = false
+                    }
                 )
-                Spacer(Modifier.width(12.dp))
-                Column {
-                    Text(text = contact.name)
-                    Text(
-                        text = contact.lastMessage ?: "No messages yet",
-                        fontSize = 12.sp,
-                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
-                    )
-                }
-                Spacer(Modifier.weight(1f))
-
-                Box {
-                    var expanded by remember { mutableStateOf(false) }
-                    IconButton(onClick = { expanded = true }) {
-                        Icon(Icons.Default.MoreVert, contentDescription = "Menu")
+                DropdownMenuItem(
+                    text = { Text("Delete Contact") },
+                    onClick = {
+                        onDelete(contact)
+                        expanded = false
                     }
-
-                    DropdownMenu(
-                        expanded = expanded,
-                        onDismissRequest = { expanded = false }
-                    ) {
-                        DropdownMenuItem(
-                            text = { Text("Edit Name") },
-                            onClick = {
-                                onEditClick(contact)
-                                expanded = false
-                            }
+                )
+                DropdownMenuItem(
+                    text = {
+                        Text(
+                            "Report",
+                            color = MaterialTheme.colorScheme.error
                         )
-                        DropdownMenuItem(
-                            text = { Text("Delete Contact") },
-                            onClick = {
-                                onDeleteClick(contact)
-                                expanded = false
-                            }
-                        )
-                        DropdownMenuItem(
-                            text = {
-                                Text(
-                                    "Report",
-                                    color = MaterialTheme.colorScheme.error
-                                )
-                            },
-                            onClick = {
-                                onReportClick(contact)
-                                expanded = false
-                            }
-                        )
+                    },
+                    onClick = {
+                        onReport(contact)
+                        expanded = false
                     }
-                }
+                )
             }
         }
     }
 }
+
+private fun shortAddress(address: String): String = if (address.length <= 16) address else address.take(8) + "..." + address.takeLast(6)
