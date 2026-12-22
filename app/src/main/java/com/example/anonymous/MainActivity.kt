@@ -1,6 +1,7 @@
 package com.example.anonymous
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -55,19 +56,29 @@ import com.example.anonymous.datastore.ChatCustomizationSettings
 import com.example.anonymous.datastore.CommunityCustomizationSettings
 import com.example.anonymous.datastore.getChatCustomizationSettings
 import com.example.anonymous.datastore.getCommunityCustomizationSettings
+import com.example.anonymous.i2p.I2pdDaemon
 import com.example.anonymous.i2p.I2pdService
 import com.example.anonymous.i2p.SAMClient
 import com.example.anonymous.messaging.MessageManager
 import com.example.anonymous.network.model.Community
 import com.example.anonymous.network.model.Contact
 import com.example.anonymous.repository.CommunityRepository
+import com.example.anonymous.ui.components.BootPhase
+import com.example.anonymous.ui.components.BootUiState
 import com.example.anonymous.ui.components.ErrorState
+import com.example.anonymous.ui.components.I2pBootScreen
 import com.example.anonymous.ui.components.RouterStatusDot
+import com.example.anonymous.ui.components.advance
+import com.example.anonymous.ui.components.rememberBootSeconds
+import com.example.anonymous.ui.components.rememberDaemonState
+import com.example.anonymous.ui.components.toBootState
 import com.example.anonymous.ui.theme.AnonymousTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.time.Duration.Companion.milliseconds
 
 class MainActivity : ComponentActivity() {
@@ -108,6 +119,7 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    @SuppressLint("BatteryLife")
     private fun requestBatteryOptimizationExemption() {
         try {
             val pm = getSystemService(POWER_SERVICE) as PowerManager
@@ -178,6 +190,18 @@ private fun hadSeenGuide(context: Context): Boolean = context.getSharedPreferenc
 private fun markGuideSeen(context: Context) {
     context.getSharedPreferences(PREFS_ONBOARDING, Context.MODE_PRIVATE)
         .edit { putBoolean(KEY_GUIDE_SEEN, true) }
+}
+
+// I2P start-up
+private const val SESSION_READY_TIMEOUT_MS = 20_000L
+private const val CONNECTED_MARK_MS = 450L
+private const val SAM_CONNECT_ATTEMPTS = 60
+
+private suspend fun MessageManager.awaitConnected(sessionId: String): Boolean {
+    startListening(sessionId)
+    return withTimeoutOrNull(SESSION_READY_TIMEOUT_MS.milliseconds) {
+        connectionState.first { it == MessageManager.ConnectionState.Connected }
+    } != null
 }
 
 @Composable
@@ -303,13 +327,15 @@ fun MainScreen(navController: NavHostController) {
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
 
+    val daemon = remember { I2pdDaemon.getInstance(context) }
+    val daemonState by rememberDaemonState(daemon)
     val samClient = remember { SAMClient.getInstance() }
     val messageManager = remember { MessageManager.getInstance(context) }
 
     var connectionError by remember { mutableStateOf<String?>(null) }
     var selectedContact by remember { mutableStateOf<Contact?>(null) }
     var selectedCommunity by remember { mutableStateOf<Community?>(null) }
-    var selectedTab = remember { mutableStateOf(Icons.Default.Home) }
+    val selectedTab = remember { mutableStateOf(Icons.Default.Home) }
     var showCustomHome by remember { mutableStateOf(false) }
     var showingAuthor by remember { mutableStateOf(false) }
     var accountIcon by remember { mutableStateOf(Icons.Default.Person) }
@@ -329,98 +355,121 @@ fun MainScreen(navController: NavHostController) {
     var retryKey by remember { mutableStateOf(0) }
 
     var hasConnectedOnce by remember { mutableStateOf(false) }
+    var showConnectedMark by remember { mutableStateOf(false) }
 
     // Guide state
     var showGuide by remember { mutableStateOf(!hadSeenGuide(context)) }
     var guideStep by remember { mutableStateOf(0) }
 
+    var boot by remember { mutableStateOf(daemon.getState().toBootState()) }
+    LaunchedEffect(daemonState) {
+        if (boot.phase.step < BootPhase.SESSION.step) {
+            boot = boot.advance(daemonState.toBootState())
+        }
+    }
+    val bootSeconds by rememberBootSeconds(running = isConnecting || showConnectedMark)
+    LaunchedEffect(showConnectedMark) {
+        if (showConnectedMark) {
+            delay(CONNECTED_MARK_MS.milliseconds)
+            showConnectedMark = false
+        }
+    }
+
     LaunchedEffect(retryKey) {
+        val wasConnected = messageManager.connectionState.value == MessageManager.ConnectionState.Connected
         isConnecting = true
+        showConnectedMark = true
         connectionError = null
+        boot = daemon.getState().toBootState()
 
-        val existingSession = samClient.getIdentitySession() ?: samClient.getActiveSessions().firstOrNull { it.style == SAMClient.SessionStyle.STREAM }
-        if (existingSession != null) {
-            Log.i("MainScreen", "Reusing registration session: ${existingSession.id}")
-            messageManager.startListening(existingSession.id)
-            restartCommunityHostServices(context)
-            return@LaunchedEffect
-        }
-
-        val prefs = context.getSharedPreferences("i2p_identity", Context.MODE_PRIVATE)
-        val savedPrivateKey = prefs.getString("sam_priv_key", null)
-        if (savedPrivateKey == null) {
-            connectionError = "No identity found — please re-register."
-            isConnecting = false
-            return@LaunchedEffect
-        }
-
-        var attempts = 0
-        while (attempts < 60) {
-            delay(2000.milliseconds)
-            val ok = withContext(Dispatchers.IO) {
-                try { samClient.connect() } catch (_: Exception) { false }
+        var session = samClient.getIdentitySession() ?: samClient.getActiveSessions().firstOrNull { it.style == SAMClient.SessionStyle.STREAM }
+        if (session != null) {
+            Log.i("MainScreen", "Reusing registration session: ${session.id}")
+        } else {
+            val savedPrivateKey = context.getSharedPreferences("i2p_identity", Context.MODE_PRIVATE).getString("sam_priv_key", null)
+            if (savedPrivateKey == null) {
+                connectionError = "No identity found — please re-register."
+                isConnecting = false
+                return@LaunchedEffect
             }
-            if (ok) break
-            attempts++
+
+            var attempts = 0
+            while (attempts < SAM_CONNECT_ATTEMPTS) {
+                val routerError = daemon.getState() as? I2pdDaemon.DaemonState.Error
+                if (routerError != null && routerError.isPermanent) {
+                    connectionError = routerError.message
+                    isConnecting = false
+                    return@LaunchedEffect
+                }
+                delay(2000.milliseconds)
+                val ok = withContext(Dispatchers.IO) {
+                    try { samClient.connect() } catch (_: Exception) { false }
+                }
+                if (ok) break
+                attempts++
+            }
+            if (attempts >= SAM_CONNECT_ATTEMPTS) {
+                connectionError = "I2P not ready after 2 minutes"
+                isConnecting = false
+                return@LaunchedEffect
+            }
+
+            boot = BootUiState(BootPhase.SESSION, "Opening session")
+            session = withContext(Dispatchers.IO) {
+                samClient.createStreamSession(savedPrivateKey = savedPrivateKey).getOrNull()
+            }
+            if (session == null) {
+                connectionError = "Failed to restore I2P session"
+                isConnecting = false
+                return@LaunchedEffect
+            }
+
+            samClient.markAsIdentitySession(session.id)
+            Log.i("MainScreen", "Recreated session after i2pd restart: ${session.id}")
         }
-        if (attempts >= 60) {
-            connectionError = "I2P not ready after 2 minutes"
+        boot = BootUiState(BootPhase.SESSION, "Opening session")
+        if (!messageManager.awaitConnected(session.id)) {
+            connectionError = "I2P session did not open"
             isConnecting = false
             return@LaunchedEffect
         }
-
-        val session = withContext(Dispatchers.IO) {
-            samClient.createStreamSession(savedPrivateKey = savedPrivateKey).getOrNull()
-        }
-        if (session == null) {
-            connectionError = "Failed to restore I2P session"
-            isConnecting = false
-            return@LaunchedEffect
-        }
-
-        samClient.markAsIdentitySession(session.id)
-
-        Log.i("MainScreen", "Recreated session after i2pd restart: ${session.id}")
-        messageManager.startListening(session.id)
         restartCommunityHostServices(context)
+
+        hasConnectedOnce = true
+        boot = BootUiState(BootPhase.CONNECTED, "Connected")
+        showConnectedMark = !wasConnected
+        isConnecting = false
     }
 
     val connectionState by messageManager.connectionState.collectAsState()
     LaunchedEffect(connectionState) {
         when (connectionState) {
             MessageManager.ConnectionState.Connected -> {
-                isConnecting = false
                 connectionError = null
                 hasConnectedOnce = true
             }
             MessageManager.ConnectionState.Disconnected -> {
-                if (hasConnectedOnce) {
+                if (hasConnectedOnce && !isConnecting) {
                     connectionError = "I2P connection lost"
                     isConnecting = false
                 }
             }
             MessageManager.ConnectionState.Error -> {
-                connectionError = "I2P session lost — tap Retry"
-                isConnecting = false
+                if (hasConnectedOnce && !isConnecting) {
+                    connectionError = "I2P session lost — tap Retry"
+                }
             }
-            else -> {}
+
+            MessageManager.ConnectionState.Connecting -> Unit
         }
     }
 
     when {
-        isConnecting -> {
-            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    CircularProgressIndicator()
-                    Spacer(modifier = Modifier.height(16.dp))
-                    Text("Connecting to I2P network...", style = MaterialTheme.typography.bodyMedium)
-                    connectionError?.let {
-                        Spacer(modifier = Modifier.height(8.dp))
-                        Text("Error: $it", color = Color.Red, fontSize = 12.sp)
-                    }
-                }
-            }
-        }
+        isConnecting || showConnectedMark -> I2pBootScreen(
+            state = boot,
+            elapsedSeconds = bootSeconds
+        )
+
         connectionError != null -> {
             val needsReregister = connectionError!!.contains("re-register", ignoreCase = true)
             ErrorState(
