@@ -5,23 +5,38 @@ import android.graphics.Bitmap
 import android.util.Base64
 import android.util.Log
 import androidx.compose.foundation.Image
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.layout.*
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.ArrowForward
-import androidx.compose.material3.*
-import androidx.compose.runtime.*
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Button
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.core.content.edit
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -29,9 +44,18 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavHostController
 import com.example.anonymous.controller.Controller
 import com.example.anonymous.i2p.I2pQRUtils
+import com.example.anonymous.i2p.I2pdDaemon
 import com.example.anonymous.i2p.I2pdService
 import com.example.anonymous.i2p.SAMClient
 import com.example.anonymous.repository.ContactRepository
+import com.example.anonymous.ui.components.BootPhase
+import com.example.anonymous.ui.components.BootUiState
+import com.example.anonymous.ui.components.ErrorState
+import com.example.anonymous.ui.components.I2pBootScreen
+import com.example.anonymous.ui.components.advance
+import com.example.anonymous.ui.components.rememberBootSeconds
+import com.example.anonymous.ui.components.rememberDaemonState
+import com.example.anonymous.ui.components.toBootState
 import com.example.anonymous.utils.PrefsHelper
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -41,8 +65,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-
-private const val TAG = "RegistrationScreen"
+import kotlin.time.Duration.Companion.milliseconds
 
 data class RegistrationUiState(
     val isLoading: Boolean = false,
@@ -231,7 +254,7 @@ class RegistrationViewModel : ViewModel() {
                 _uiState.update {
                     it.copy(statusText = "Retrying session creation (${attempt + 2}/$SESSION_CREATE_MAX_RETRIES)...")
                 }
-                delay(SESSION_CREATE_RETRY_DELAY_MS)
+                delay(SESSION_CREATE_RETRY_DELAY_MS.milliseconds)
 
                 // Wait for SAM to be responsive again before retrying
                 val samBack = waitForSamStable(30_000L, samClient)
@@ -250,22 +273,14 @@ class RegistrationViewModel : ViewModel() {
             attempt++
             val firstOk = withContext(Dispatchers.IO) { samClient.connect() }
             if (!firstOk) {
-                val elapsedSec = attempt * 2
-                _uiState.update {
-                    it.copy(statusText = when {
-                        elapsedSec < 30  -> "Connecting to I2P network..."
-                        elapsedSec < 120 -> "Downloading network database (~${elapsedSec}s).\nFirst launch takes a few minutes."
-                        elapsedSec < 300 -> "Reseeding network database (~${elapsedSec / 60}min).\nPlease keep the app open."
-                        else             -> "Still reseeding... (~${elapsedSec / 60}min elapsed).\nThis is normal on first launch."
-                    })
-                }
-                delay(2000)
+                _uiState.update { it.copy(statusText = "Connecting to I2P network...") }
+                delay(2000.milliseconds)
                 continue
             }
 
             Log.i(TAG, "SAM responded (attempt $attempt), confirming stability in 3s...")
             _uiState.update { it.copy(statusText = "Verifying I2P stability...") }
-            delay(3000)
+            delay(3000.milliseconds)
 
             val secondOk = withContext(Dispatchers.IO) { samClient.connect() }
             if (secondOk) {
@@ -295,150 +310,174 @@ fun RegistrationScreen(
 
     LaunchedEffect(uiState.isIdentityReady, uiState.autoNavigate) {
         if (uiState.isIdentityReady && uiState.autoNavigate) {
-            delay(16)
+            delay(16.milliseconds)
             navController.navigate("main") {
                 popUpTo("registration") { inclusive = true }
             }
         }
     }
 
-    Scaffold(modifier = Modifier.fillMaxSize()) { innerPadding ->
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding)
-                .padding(16.dp),
-            verticalArrangement = Arrangement.Center,
-            horizontalAlignment = Alignment.CenterHorizontally
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(MaterialTheme.colorScheme.background)
+            .safeDrawingPadding()
+    ) {
+        when {
+            uiState.isIdentityReady && uiState.identityBitmap != null -> IdentityReadyContent(
+                bitmap = uiState.identityBitmap!!,
+                address = uiState.myB32.orEmpty(),
+                onContinue = {
+                    navController.navigate("main") {
+                        popUpTo("registration") { inclusive = true }
+                    }
+                }
+            )
+
+            uiState.isLoading -> RegistrationProgress(statusText = uiState.statusText)
+
+            uiState.errorMessage != null -> ErrorState(
+                title = "Couldn't create your identity!",
+                message = uiState.errorMessage.orEmpty(),
+                onRetry = { viewModel.createIdentity(context) },
+                retryLabel = "Try again"
+            )
+
+            else -> Introduction(
+                onCreate = {
+                    viewModel.createIdentity(context)
+                }
+            )
+        }
+    }
+}
+
+@Composable
+private fun Introduction(onCreate: () -> Unit) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(horizontal = 32.dp),
+        verticalArrangement = Arrangement.Center,
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Text(
+            text = "Anonymous",
+            style = MaterialTheme.typography.headlineLarge,
+            textAlign = TextAlign.Center
+        )
+        Spacer(modifier = Modifier.height(40.dp))
+        Text(
+            text = "Create your Anonymous identity. \nYour keys never leave this device.",
+            style = MaterialTheme.typography.bodyLarge,
+            textAlign = TextAlign.Center
+        )
+        Spacer(modifier = Modifier.height(32.dp))
+        Button(
+            onClick = onCreate,
+            shape = MaterialTheme.shapes.large,
+            contentPadding = PaddingValues(horizontal = 32.dp, vertical = 14.dp)
         ) {
-            Text("Welcome to Anonymous!", style = MaterialTheme.typography.titleLarge)
-            Spacer(modifier = Modifier.height(16.dp))
+            Text("Be Anonymous!")
+        }
+        Spacer(modifier = Modifier.height(12.dp))
+        Text(
+            text = "Your private key stays on this device — it is never shared.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            textAlign = TextAlign.Center
+        )
+    }
+}
 
-            if (uiState.isIdentityReady && uiState.identityBitmap != null) {
-                Image(
-                    bitmap = uiState.identityBitmap!!.asImageBitmap(),
-                    contentDescription = "Your Anonymous Identity QR Code",
-                    modifier = Modifier.size(256.dp)
-                )
-                Spacer(modifier = Modifier.height(8.dp))
-                uiState.myB32?.let { b32 ->
-                    Text(
-                        text = b32,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = Color.Gray,
-                        textAlign = TextAlign.Center
-                    )
-                }
-                Spacer(modifier = Modifier.height(16.dp))
+@Composable
+private fun RegistrationProgress(statusText: String) {
+    val context = LocalContext.current
+    val daemon = remember { I2pdDaemon.getInstance(context) }
+    val daemonState by rememberDaemonState(daemon)
+    val elapsedSeconds by rememberBootSeconds(running = true)
+    var boot by remember { mutableStateOf(daemon.getState().toBootState()) }
 
-                Surface(
-                    modifier = Modifier
-                        .wrapContentWidth()
-                        .height(48.dp)
-                        .clickable(
-                            indication = null,
-                            interactionSource = remember { MutableInteractionSource() },
-                            role = Role.Button,
-                            onClick = {
-                                navController.navigate("main") {
-                                    popUpTo("registration") { inclusive = true }
-                                }
-                            }
-                        ),
-                    shape = MaterialTheme.shapes.medium,
-                    color = MaterialTheme.colorScheme.primary,
-                    contentColor = MaterialTheme.colorScheme.onPrimary
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 24.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Icon(Icons.Default.ArrowForward, contentDescription = null)
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text("Continue", style = MaterialTheme.typography.bodyLarge)
-                    }
-                }
+    LaunchedEffect(daemonState, statusText) {
+        val identityStep = statusText.toIdentityStep()
+        boot = if (identityStep == null) {
+            daemonState.toBootState()
+        } else {
+            boot.advance(identityStep)
+        }
+    }
 
-                Spacer(modifier = Modifier.height(16.dp))
-                Text(
-                    text = "Your Anonymous identity is ready!\nShare this QR so others can reach you.",
-                    fontSize = 12.sp,
-                    textAlign = TextAlign.Center,
-                    color = Color.Gray
-                )
-            } else {
-                when {
-                    uiState.isLoading -> {
-                        CircularProgressIndicator()
-                        Spacer(modifier = Modifier.height(16.dp))
-                        Text(
-                            text = uiState.statusText,
-                            style = MaterialTheme.typography.bodyMedium,
-                            textAlign = TextAlign.Center
-                        )
-                    }
-                    uiState.errorMessage != null -> {
-                        Text(
-                            text = "Error: ${uiState.errorMessage}",
-                            color = Color.Red,
-                            textAlign = TextAlign.Center
-                        )
-                    }
-                    else -> {
-                        Text(
-                            text = "Create your Anonymous identity.\nYour keys never leave this device.",
-                            style = MaterialTheme.typography.bodyMedium,
-                            textAlign = TextAlign.Center
-                        )
-                    }
-                }
+    I2pBootScreen(state = boot, elapsedSeconds = elapsedSeconds)
+}
 
-                Spacer(modifier = Modifier.height(24.dp))
+private fun String.toIdentityStep(): BootUiState? = when {
+    startsWith("Verifying") -> BootUiState(BootPhase.SESSION, "Checking the connection")
+    startsWith("Creating identity") -> BootUiState(BootPhase.SESSION, "Creating your identity")
+    startsWith("Retrying session creation") -> BootUiState(
+        phase = BootPhase.SESSION,
+        title = "Opening a session",
+        message = "The first attempt did not go through. Trying again."
+    )
+    startsWith("Generating QR code") -> BootUiState(
+        phase = BootPhase.SESSION,
+        title = "Finishing",
+        message = "Saving your identity and drawing its QR code."
+    )
+    else -> null
+}
 
-                Surface(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(48.dp)
-                        .padding(horizontal = 16.dp)
-                        .alpha(if (uiState.isLoading) 0.6f else 1f)
-                        .clickable(
-                            enabled = !uiState.isLoading,
-                            indication = null,
-                            interactionSource = remember { MutableInteractionSource() },
-                            role = Role.Button,
-                            onClick = {
-                                Log.i(TAG, "Be Anonymous! clicked")
-                                viewModel.createIdentity(context)
-                            }
-                        ),
-                    shape = MaterialTheme.shapes.medium,
-                    color = MaterialTheme.colorScheme.primary,
-                    contentColor = MaterialTheme.colorScheme.onPrimary
-                ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        if (uiState.isLoading) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(22.dp),
-                                strokeWidth = 2.5.dp,
-                                color = MaterialTheme.colorScheme.onPrimary
-                            )
-                        } else {
-                            Text(
-                                text = if (uiState.errorMessage != null) "Retry" else "Be Anonymous!",
-                                style = MaterialTheme.typography.bodyLarge
-                            )
-                        }
-                    }
-                }
-
-                Spacer(modifier = Modifier.height(8.dp))
-                Text(
-                    text = "Your private key stays on this device — it is never shared.",
-                    fontSize = 10.sp,
-                    textAlign = TextAlign.Center,
-                    color = Color.Gray
-                )
-            }
+@Composable
+private fun IdentityReadyContent(
+    bitmap: Bitmap,
+    address: String,
+    onContinue: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 24.dp, vertical = 32.dp),
+        verticalArrangement = Arrangement.Center,
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Text(
+            text = "Your identity is ready",
+            style = MaterialTheme.typography.headlineSmall,
+            textAlign = TextAlign.Center
+        )
+        Spacer(modifier = Modifier.height(8.dp))
+        Text(
+            text = "This QR code is your address. Share it so others can reach you.",
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            textAlign = TextAlign.Center
+        )
+        Spacer(modifier = Modifier.height(24.dp))
+        Surface(
+            shape = MaterialTheme.shapes.extraLarge,
+            color = Color.White
+        ) {
+            Image(
+                bitmap = bitmap.asImageBitmap(),
+                contentDescription = "Your Anonymous Identity QR Code",
+                modifier = Modifier.size(240.dp).padding(16.dp)
+            )
+        }
+        Spacer(modifier = Modifier.height(20.dp))
+        Text(
+            text = address,
+            style = MaterialTheme.typography.labelMedium,
+            fontFamily = FontFamily.Monospace,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            textAlign = TextAlign.Center
+        )
+        Spacer(modifier = Modifier.height(16.dp))
+        Button(
+            onClick = onContinue,
+            shape = MaterialTheme.shapes.large,
+            contentPadding = PaddingValues(horizontal = 32.dp, vertical = 14.dp)
+        ) {
+            Text("Continue")
         }
     }
 }
