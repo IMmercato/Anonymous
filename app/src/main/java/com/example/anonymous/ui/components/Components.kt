@@ -1,5 +1,7 @@
 package com.example.anonymous.ui.components
 
+import android.net.Uri
+import android.os.Build
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -8,6 +10,7 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -16,16 +19,20 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Router
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -34,20 +41,33 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import coil.ImageLoader
+import coil.compose.AsyncImage
+import coil.decode.GifDecoder
+import coil.decode.ImageDecoderDecoder
+import coil.request.ImageRequest
 import com.example.anonymous.i2p.I2pdDaemon
+import com.example.anonymous.media.MediaChunkManager
+import com.example.anonymous.media.MediaLoadState
 import com.example.anonymous.ui.theme.LocalStatusColors
 import kotlinx.coroutines.delay
+import java.text.SimpleDateFormat
+import java.util.Locale
 import kotlin.time.Duration.Companion.milliseconds
 
 // I2p start-up
@@ -406,9 +426,13 @@ fun StatusDot(status: LinkStatus, modifier: Modifier = Modifier, size: Dp = 10.d
     )
     Box(modifier = modifier.size(size * 2), contentAlignment = Alignment.Center) {
         if (status == LinkStatus.Connecting) {
-            Box(modifier = Modifier.size(size * 2).background(color.copy(alpha = pulse * 0.35f), CircleShape))
+            Box(modifier = Modifier
+                .size(size * 2)
+                .background(color.copy(alpha = pulse * 0.35f), CircleShape))
         }
-        Box(modifier = Modifier.size(size).background(color, CircleShape))
+        Box(modifier = Modifier
+            .size(size)
+            .background(color, CircleShape))
     }
 }
 
@@ -478,4 +502,135 @@ fun Pill(
             maxLines = 1
         )
     }
+}
+
+// Media
+@Composable
+fun rememberGifLoader(): ImageLoader {
+    val context = LocalContext.current
+    return remember(context.applicationContext) {
+        ImageLoader.Builder(context.applicationContext)
+            .components {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) add(ImageDecoderDecoder.Factory())
+                else add(GifDecoder.Factory())
+            }
+            .build()
+    }
+}
+
+@Composable
+fun rememberTimeFormatter(): SimpleDateFormat = remember { SimpleDateFormat("HH:mm", Locale.getDefault()) }
+
+@Composable
+fun MediaAttachment(
+    mediaId: String,
+    mediaManager: MediaChunkManager,
+    imageLoader: ImageLoader,
+    modifier: Modifier,
+    onRequestMedia: (() -> Unit)? = null
+) {
+    val state by mediaManager.stateFor(mediaId).collectAsState()
+
+    Box(
+        modifier = modifier
+            .heightIn(min = 80.dp, max = 220.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .background(MaterialTheme.colorScheme.surfaceVariant),
+        contentAlignment = Alignment.Center
+    ) {
+        when (val s = state) {
+            is MediaLoadState.Ready -> {
+                AsyncImage(
+                    model = ImageRequest.Builder(LocalContext.current)
+                        .data(s.file)
+                        .crossfade(true)
+                        .build(),
+                    imageLoader = imageLoader,
+                    contentDescription = "Shared image",
+                    modifier = Modifier.fillMaxSize(),
+                    contentScale = ContentScale.Crop
+                )
+            }
+            is MediaLoadState.Loading -> {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center,
+                    modifier = Modifier.padding(12.dp)
+                ) {
+                    val process = if (s.meta.chunkCount > 0) s.received.toFloat() / s.meta.chunkCount else 0f
+                    CircularProgressIndicator(
+                        progress = { process },
+                        modifier = Modifier.size(36.dp)
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = "${s.received}/${s.meta.chunkCount} chunks",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+            is MediaLoadState.Pending -> {
+                if (onRequestMedia != null) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Center,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .clickable { onRequestMedia() }
+                            .padding(16.dp)
+                    ) {
+                        Icon(Icons.Default.Download, contentDescription = "Download image", modifier = Modifier.size(32.dp), tint = MaterialTheme.colorScheme.primary)
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = "Tap to load image\n(${s.meta.totalSize / 1024} KB)",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            textAlign = TextAlign.Center
+                        )
+                    }
+                } else {
+                    CircularProgressIndicator(modifier = Modifier.size(28.dp))
+                }
+            }
+            MediaLoadState.Unknown -> {
+                CircularProgressIndicator(modifier = Modifier.size(28.dp))
+            }
+
+            MediaLoadState.Error -> {
+                Text(
+                    text = "Failed to load image",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error
+                )
+            }
+        }
+    }
+}
+
+@Composable
+fun MediaPreviewStrip(
+    uri: Uri,
+    onRemove: () -> Unit
+) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .height(120.dp)
+            .padding(horizontal = 8.dp)
+    ) {
+        AsyncImage(
+            model = uri,
+            contentDescription = "Selected media preview",
+            modifier = Modifier
+                .fillMaxSize()
+                .clip(RoundedCornerShape(8.dp)),
+            contentScale = ContentScale.Crop
+        )
+        TextButton(
+            onClick = onRemove,
+            modifier = Modifier.align(Alignment.TopEnd)
+        ) { Text("X", color = Color.White) }
+    }
+    Spacer(modifier = Modifier.height(4.dp))
 }
